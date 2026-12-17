@@ -9,16 +9,21 @@ NESTA VERSÃO:
     (ex: Mais de 1.5 / 2.5 / 3.5), cada linha vira uma aposta separada,
     todas com o mesmo `grupo` pra o dashboard agrupar.
   • Cada aposta guarda o AUTOR (quem mandou o print).
-  • NOVO: detecta apostas feitas em CRIPTO (LTC, BTC, ETH, USDT — casas
+  • Detecta apostas feitas em CRIPTO (LTC, BTC, ETH, USDT — casas
     tipo TrustDice usam Ł, ₿, Ξ). Busca a cotação atual em BRL (CoinGecko)
     no momento do registro e grava o valor JÁ CONVERTIDO no campo `stake`
     (o dashboard continua só em reais, sem precisar mudar nada). O valor
     original na cripto e a cotação usada ficam guardados como referência.
+  • NOVO: aceita também MENSAGEM DE TEXTO encaminhada (padrão BFBOTLEOPELE /
+    Betou: "GOLDEN BOOST · Betou", jogo, mercado, odd "1,20 → 1,50",
+    "Cupom pronto na Betou (R$ 50)"). Lê por regex (sem gastar IA) e
+    pergunta só o que faltar.
 
 Usa WEBHOOK em vez de polling.
 """
 
 import os
+import re
 import json
 import uuid
 import logging
@@ -268,6 +273,66 @@ def parsear_data(texto: str):
     return None
 
 # ══════════════════════════════════════════════════════════════════
+# LEITURA DE MENSAGEM DE TEXTO (padrão BFBOTLEOPELE / Betou)
+# ══════════════════════════════════════════════════════════════════
+ESPORTE_POR_EMOJI = {
+    "🏀": "Basquete", "⚽": "Futebol", "🎾": "Tênis",
+    "🥊": "MMA", "🏐": "Vôlei", "🎮": "E-sports",
+}
+
+def _num(s: str) -> float:
+    s = s.strip()
+    return float(s.replace(".", "").replace(",", ".")) if "," in s else float(s)
+
+def _limpa(l: str) -> str:
+    return re.sub(r"^[^\w(]+", "", l).strip()   # tira emoji do início
+
+def parse_texto_aposta(texto: str):
+    """Lê mensagem de bilhete em texto. Retorna dict ou None se não reconhecer."""
+    if not texto:
+        return None
+    linhas = [l.strip() for l in texto.splitlines() if l.strip()]
+    if not linhas:
+        return None
+
+    # odd: número depois da seta (odd turbinada)
+    m = re.search(r"(\d+[.,]\d+)\s*(?:→|->|➡️?)\s*(\d+[.,]\d+)", texto)
+    if not m:
+        return None
+    odd = _num(m.group(2))
+
+    # cabeçalho "GOLDEN BOOST · Betou" -> casa
+    casa = None
+    cab = _limpa(linhas[0])
+    if "·" in cab:
+        casa = cab.split("·", 1)[1].strip() or None
+    if not casa:
+        mc = re.search(r"Cupom pronto na (\w+)", texto)
+        casa = mc.group(1) if mc else None
+
+    # jogo + esporte (linha com " x " entre dois times)
+    jogo, esporte = None, None
+    for l in linhas:
+        partes = re.split(r"\s+(?:x|vs\.?)\s+", _limpa(l), maxsplit=1, flags=re.I)
+        if len(partes) == 2:
+            jogo = f"{partes[0].strip()} x {partes[1].strip()}"
+            esporte = next((v for k, v in ESPORTE_POR_EMOJI.items() if k in l), None)
+            break
+
+    # mercado/seleção (linha com 🎯)
+    selecao = next((_limpa(l) for l in linhas if l.startswith("🎯")), None)
+
+    ap = " - ".join(p for p in (jogo, selecao) if p)
+    if not ap:
+        return None
+
+    ms = re.search(r"R\$\s*(\d+(?:[.,]\d+)?)", texto)
+    valor = _num(ms.group(1)) if ms else None
+
+    return {"esporte": esporte or "Outros", "casa": casa, "ap": ap,
+            "odd": odd, "valor": valor}
+
+# ══════════════════════════════════════════════════════════════════
 # FIRESTORE
 # ══════════════════════════════════════════════════════════════════
 def gravar_aposta(esp, ap, odd, stake, casa, dat, autor, autor_id, grupo=None, tipo="simples",
@@ -317,6 +382,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🤖 SuperOdds Bot ativo!\n\n"
         "Me manda o print do bilhete que eu cadastro como pendente.\n"
+        "Também aceito a mensagem de texto encaminhada (padrão Betou / "
+        "BFBOTLEOPELE) — eu leio e pergunto só o que faltar.\n"
         "Se for uma escada (mesma aposta em várias linhas), eu detecto e "
         "cadastro cada linha separada automaticamente.\n"
         "Também entendo apostas em cripto (Ł, ₿, Ξ) — converto pra R$ na "
@@ -328,6 +395,7 @@ async def receber_print(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     await update.message.reply_text("🔎 Lendo o print...")
+    context.user_data.clear()  # evita sobras de um cadastro anterior que deu erro
 
     photo = update.message.photo[-1]
     file = await context.bot.get_file(photo.file_id)
@@ -463,6 +531,53 @@ async def receber_print(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(resumo_base)
     return AGUARDANDO_VALOR
 
+async def receber_texto_bilhete(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mensagem de texto encaminhada (padrão BFBOTLEOPELE / Betou)."""
+    if not autorizado(update):
+        return ConversationHandler.END
+
+    dados = parse_texto_aposta(update.message.text or "")
+    if not dados:
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("⚠ Não reconheci esse formato. Manda o print do bilhete 📸")
+        return ConversationHandler.END
+
+    context.user_data.clear()
+    autor, autor_id = nome_autor(update)
+    context.user_data.update({
+        "esp": dados["esporte"], "autor": autor, "autor_id": autor_id,
+        "moeda": "BRL", "modo": "unico", "tipo": "simples",
+        "ap": dados["ap"], "odd": dados["odd"],
+    })
+    if dados["casa"]:
+        context.user_data["casa"] = dados["casa"]
+    if dados["valor"] is not None:
+        context.user_data["stake"] = dados["valor"]
+
+    resumo = (
+        f"✅ Identifiquei:\n\n"
+        f"🏅 Esporte: {dados['esporte']}\n"
+        f"🎯 Aposta: {dados['ap']}\n"
+        f"📈 Odd: {dados['odd']}\n"
+    )
+    if dados["casa"]:
+        resumo += f"🏦 Casa: {dados['casa']}\n"
+    if dados["valor"] is not None:
+        resumo += f"💰 Valor: R$ {dados['valor']:.2f}\n"
+
+    # pergunta só o que faltar
+    if dados["valor"] is None:
+        await update.message.reply_text(resumo + "\n💰 Quanto você apostou? (só o número, ex: 50)")
+        return AGUARDANDO_VALOR
+    if not dados["casa"]:
+        await update.message.reply_text(resumo + "\n🏦 Em qual casa de apostas?")
+        return AGUARDANDO_CASA
+    hoje_fmt = agora().strftime("%d/%m")
+    await update.message.reply_text(
+        resumo + f"\n📅 Qual o dia da aposta?\nManda 'hoje', 'ontem', ou a data (ex: {hoje_fmt})"
+    )
+    return AGUARDANDO_DATA
+
 async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not autorizado(update):
         return ConversationHandler.END
@@ -491,6 +606,12 @@ async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     else:
         context.user_data["stake"] = valor
+        if context.user_data.get("casa"):   # veio do texto: casa já conhecida
+            hoje_fmt = agora().strftime("%d/%m")
+            await update.message.reply_text(
+                f"📅 Qual o dia da aposta?\nManda 'hoje', 'ontem', ou a data (ex: {hoje_fmt})"
+            )
+            return AGUARDANDO_DATA
         await update.message.reply_text("🏦 Em qual casa de apostas?")
     return AGUARDANDO_CASA
 
@@ -658,7 +779,7 @@ async def texto_avulso(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "edit_bet_id" in context.user_data and "edit_campo" in context.user_data:
         await _aplicar_edicao(update, context)
         return
-    await update.message.reply_text("Me manda um print do bilhete pra eu cadastrar! 📸")
+    await update.message.reply_text("Me manda um print (ou a mensagem do bilhete) pra eu cadastrar! 📸")
 
 # ══════════════════════════════════════════════════════════════════
 # RESOLVER PENDENTES (Mini App)
@@ -742,7 +863,15 @@ async def run_bot():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.PHOTO, receber_print)],
+        entry_points=[
+            MessageHandler(filters.PHOTO, receber_print),
+            # mensagem de texto encaminhada (padrão BFBOTLEOPELE / Betou)
+            MessageHandler(
+                filters.TEXT & ~filters.COMMAND
+                & filters.Regex(r"\d[.,]\d+\s*(?:→|->)\s*\d|Cupom pronto"),
+                receber_texto_bilhete,
+            ),
+        ],
         states={
             AGUARDANDO_VALOR: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_valor)],
             AGUARDANDO_CASA: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_casa)],
