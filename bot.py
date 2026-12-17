@@ -90,6 +90,10 @@ openrouter_client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
 )
 
+# modelo de visão no OpenRouter — troque pela variável OPENROUTER_MODEL no Render
+# se este sair do ar de novo, sem precisar mexer no código
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3-flash-preview").strip()
+
 SPORTS = ['Futebol', 'Basquete', 'Tênis', 'MMA', 'Vôlei', 'E-sports', 'Outros']
 
 # estados da conversa
@@ -213,7 +217,7 @@ Responda APENAS com um único JSON válido, sem texto antes ou depois:
 Use null quando não conseguir ler um campo. Seja tolerante com formatos diferentes."""
 
     resp = openrouter_client.chat.completions.create(
-        model="google/gemini-2.5-flash",
+        model=OPENROUTER_MODEL,
         messages=[
             {"role": "system", "content": "You are a JSON extraction assistant. Respond ONLY with valid JSON, no thinking, no explanation, no markdown."},
             {"role": "user", "content": [
@@ -221,7 +225,7 @@ Use null quando não conseguir ler um campo. Seja tolerante com formatos diferen
                 {"type": "text", "text": prompt},
             ]},
         ],
-        max_tokens=900,
+        max_tokens=2500,  # folga: modelos Gemini 3 gastam tokens pensando
     )
 
     vazio = {"esporte": None, "tipo": "simples", "moeda": "BRL", "odd_total": None, "selecoes": []}
