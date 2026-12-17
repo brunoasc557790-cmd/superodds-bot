@@ -94,6 +94,28 @@ openrouter_client = OpenAI(
 # se este sair do ar de novo, sem precisar mexer no código
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3-flash-preview").strip()
 
+# casas de apostas que aparecem como BOTÕES na hora de cadastrar.
+# Troque a lista abaixo (ou defina a variável CASAS no Render, separada por vírgula).
+_casas_env = os.environ.get("CASAS", "").strip()
+CASAS = [c.strip() for c in _casas_env.split(",") if c.strip()] if _casas_env else [
+    "Br365", "Betou", "99", "Betaro", "Velvet", "Betaro + Velvet",
+    "Clones", "Capita10", "Bingo em Casa",
+]
+
+def teclado_casas(sugerida: str | None = None) -> InlineKeyboardMarkup:
+    """Botões das casas, 2 por linha. Digitar o nome também continua funcionando.
+    Se vier `sugerida` (ex: a casa que estava na mensagem), ela aparece primeiro,
+    em destaque, pra você só confirmar ou trocar."""
+    linhas = []
+    outras = CASAS
+    if sugerida:
+        linhas.append([InlineKeyboardButton(f"⭐ {sugerida} (da mensagem)",
+                                            callback_data=f"casa|{sugerida}")])
+        outras = [c for c in CASAS if c.lower() != sugerida.lower()]
+    botoes = [InlineKeyboardButton(c, callback_data=f"casa|{c}") for c in outras]
+    linhas += [botoes[i:i + 2] for i in range(0, len(botoes), 2)]
+    return InlineKeyboardMarkup(linhas)
+
 SPORTS = ['Futebol', 'Basquete', 'Tênis', 'MMA', 'Vôlei', 'E-sports', 'Outros']
 
 # estados da conversa
@@ -279,6 +301,9 @@ def parsear_data(texto: str):
 # ══════════════════════════════════════════════════════════════════
 # LEITURA DE MENSAGEM DE TEXTO (padrão BFBOTLEOPELE / Betou)
 # ══════════════════════════════════════════════════════════════════
+# valor apostado (R$) assumido em toda mensagem de texto encaminhada
+VALOR_PADRAO_TEXTO = float(os.environ.get("VALOR_PADRAO_TEXTO", "100"))
+
 ESPORTE_POR_EMOJI = {
     "🏀": "Basquete", "⚽": "Futebol", "🎾": "Tênis",
     "🥊": "MMA", "🏐": "Vôlei", "🎮": "E-sports",
@@ -300,7 +325,8 @@ def parse_texto_aposta(texto: str):
         return None
 
     # odd: número depois da seta (odd turbinada)
-    m = re.search(r"(\d+[.,]\d+)\s*(?:→|->|➡️?)\s*(\d+[.,]\d+)", texto)
+    # (aceita qualquer símbolo de seta: →  ➜  ➔  ➡️  ->  =>  etc.)
+    m = re.search(r"(\d+[.,]\d+)\s*[^\w\s.,]{1,3}\s*(\d+[.,]\d+)", texto)
     if not m:
         return None
     odd = _num(m.group(2))
@@ -330,8 +356,8 @@ def parse_texto_aposta(texto: str):
     if not ap:
         return None
 
-    ms = re.search(r"R\$\s*(\d+(?:[.,]\d+)?)", texto)
-    valor = _num(ms.group(1)) if ms else None
+    # nas mensagens de texto o valor é SEMPRE o padrão (ignora o "R$ 50" do cupom)
+    valor = VALOR_PADRAO_TEXTO
 
     return {"esporte": esporte or "Outros", "casa": casa, "ap": ap,
             "odd": odd, "valor": valor}
@@ -474,8 +500,9 @@ async def receber_print(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(
             f"🪜 Identifiquei uma *{tipo}* com {len(selecoes)} linhas:\n\n"
-            f"{linhas}\n\n{rodape}\n\n🏦 Em qual casa de apostas?",
+            f"{linhas}\n\n{rodape}\n\n🏦 Em qual casa de apostas? (toque numa opção ou digite)",
             parse_mode="Markdown",
+            reply_markup=teclado_casas(),
         )
         return AGUARDANDO_CASA
 
@@ -524,7 +551,10 @@ async def receber_print(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             context.user_data["stake"] = stake_original
             resumo_base += f"💰 Valor: R$ {stake_original:.2f}\n"
-        await update.message.reply_text(resumo_base + "\n🏦 Em qual casa de apostas?")
+        await update.message.reply_text(
+            resumo_base + "\n🏦 Em qual casa de apostas? (toque numa opção ou digite)",
+            reply_markup=teclado_casas(),
+        )
         return AGUARDANDO_CASA
 
     # valor não veio no print — pergunta, já na moeda certa
@@ -553,8 +583,8 @@ async def receber_texto_bilhete(update: Update, context: ContextTypes.DEFAULT_TY
         "moeda": "BRL", "modo": "unico", "tipo": "simples",
         "ap": dados["ap"], "odd": dados["odd"],
     })
-    if dados["casa"]:
-        context.user_data["casa"] = dados["casa"]
+    # a casa da mensagem NÃO é assumida: o mesmo bilhete pode existir em mais de
+    # uma casa (ex: Velvet e Betaro), então ela vira só uma SUGESTÃO pra confirmar.
     if dados["valor"] is not None:
         context.user_data["stake"] = dados["valor"]
 
@@ -564,23 +594,21 @@ async def receber_texto_bilhete(update: Update, context: ContextTypes.DEFAULT_TY
         f"🎯 Aposta: {dados['ap']}\n"
         f"📈 Odd: {dados['odd']}\n"
     )
-    if dados["casa"]:
-        resumo += f"🏦 Casa: {dados['casa']}\n"
     if dados["valor"] is not None:
         resumo += f"💰 Valor: R$ {dados['valor']:.2f}\n"
 
-    # pergunta só o que faltar
     if dados["valor"] is None:
         await update.message.reply_text(resumo + "\n💰 Quanto você apostou? (só o número, ex: 50)")
         return AGUARDANDO_VALOR
-    if not dados["casa"]:
-        await update.message.reply_text(resumo + "\n🏦 Em qual casa de apostas?")
-        return AGUARDANDO_CASA
-    hoje_fmt = agora().strftime("%d/%m")
+
+    # sempre confirma a casa (a da mensagem vem em destaque)
+    aviso = f"A mensagem diz {dados['casa']} — confirma ou escolhe outra:" if dados["casa"] \
+        else "Em qual casa de apostas? (toque numa opção ou digite)"
     await update.message.reply_text(
-        resumo + f"\n📅 Qual o dia da aposta?\nManda 'hoje', 'ontem', ou a data (ex: {hoje_fmt})"
+        resumo + f"\n🏦 {aviso}",
+        reply_markup=teclado_casas(dados["casa"]),
     )
-    return AGUARDANDO_DATA
+    return AGUARDANDO_CASA
 
 async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not autorizado(update):
@@ -606,7 +634,8 @@ async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["stake_original"] = valor
         await update.message.reply_text(
             f"💱 {fmt_cripto(valor)} {moeda} ≈ R$ {stake_brl:.2f} (cotação R$ {cotacao:.2f})\n\n"
-            f"🏦 Em qual casa de apostas?"
+            f"🏦 Em qual casa de apostas? (toque numa opção ou digite)",
+            reply_markup=teclado_casas(),
         )
     else:
         context.user_data["stake"] = valor
@@ -616,8 +645,30 @@ async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📅 Qual o dia da aposta?\nManda 'hoje', 'ontem', ou a data (ex: {hoje_fmt})"
             )
             return AGUARDANDO_DATA
-        await update.message.reply_text("🏦 Em qual casa de apostas?")
+        await update.message.reply_text(
+            "🏦 Em qual casa de apostas? (toque numa opção ou digite)",
+            reply_markup=teclado_casas(),
+        )
     return AGUARDANDO_CASA
+
+async def escolher_casa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Clique num botão de casa."""
+    query = update.callback_query
+    if not autorizado(update):
+        await query.answer()
+        return ConversationHandler.END
+    await query.answer()
+    casa = query.data.split("|", 1)[1]
+    context.user_data["casa"] = casa
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)  # some com os botões
+    except Exception:
+        pass
+    hoje_fmt = agora().strftime("%d/%m")
+    await query.message.reply_text(
+        f"🏦 Casa: {casa}\n\n📅 Qual o dia da aposta?\nManda 'hoje', 'ontem', ou a data (ex: {hoje_fmt})"
+    )
+    return AGUARDANDO_DATA
 
 async def receber_casa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not autorizado(update):
@@ -872,13 +923,16 @@ async def run_bot():
             # mensagem de texto encaminhada (padrão BFBOTLEOPELE / Betou)
             MessageHandler(
                 filters.TEXT & ~filters.COMMAND
-                & filters.Regex(r"\d[.,]\d+\s*(?:→|->)\s*\d|Cupom pronto"),
+                & filters.Regex(r"\d[.,]\d+\s*[^\w\s.,]{1,3}\s*\d[.,]\d+|Cupom pronto"),
                 receber_texto_bilhete,
             ),
         ],
         states={
             AGUARDANDO_VALOR: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_valor)],
-            AGUARDANDO_CASA: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_casa)],
+            AGUARDANDO_CASA: [
+                CallbackQueryHandler(escolher_casa, pattern=r"^casa\|"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receber_casa),
+            ],
             AGUARDANDO_DATA: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_data)],
         },
         fallbacks=[CommandHandler("cancelar", cancelar)],
