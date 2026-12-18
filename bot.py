@@ -24,6 +24,7 @@ Usa WEBHOOK em vez de polling.
 
 import os
 import re
+import asyncio
 import json
 import uuid
 import logging
@@ -927,6 +928,11 @@ async def run_bot():
         .build()
     )
 
+    # só vira "pronto" depois que o bot conectou no Telegram e iniciou.
+    # Mensagens que chegam antes (a que ACORDOU o serviço) esperam aqui em vez
+    # de dar erro — antes elas eram perdidas.
+    pronto = asyncio.Event()
+
     conv = ConversationHandler(
         entry_points=[
             MessageHandler(filters.PHOTO, receber_print),
@@ -965,6 +971,10 @@ async def run_bot():
     webhook_url = f"{RENDER_EXTERNAL_URL}{webhook_path}"
 
     async def handle_webhook(request: web.Request) -> web.Response:
+        try:
+            await asyncio.wait_for(pronto.wait(), timeout=55)
+        except asyncio.TimeoutError:
+            return web.Response(status=503, text="iniciando")
         data = await request.json()
         update = Update.de_json(data, app.bot)
         await app.process_update(update)
@@ -1085,8 +1095,6 @@ async def run_bot():
     web_app.router.add_get("/resolve", handle_resolve)
     web_app.router.add_post("/resolve-multi-v2", handle_resolve_multi_v2)
 
-    import asyncio
-
     async def com_retry(nome, coro_fn, tentativas=6):
         """Tenta de novo se a rede ainda não estiver pronta (acordando do sono)."""
         for i in range(1, tentativas + 1):
@@ -1115,6 +1123,7 @@ async def run_bot():
             lambda: app.bot.set_webhook(url=webhook_url, allowed_updates=Update.ALL_TYPES),
         )
         await app.start()
+        pronto.set()
         log.info(f"Bot iniciado via webhook em {webhook_url}")
         await asyncio.Event().wait()
     finally:
