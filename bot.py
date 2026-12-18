@@ -915,7 +915,17 @@ async def callback_resolver(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def run_bot():
     from aiohttp import web
 
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    # timeouts folgados: quando o Render acorda do "sono" a rede demora a subir
+    # e o padrão (5s) estourava com telegram.error.TimedOut no get_me.
+    app = (
+        Application.builder()
+        .token(TELEGRAM_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(30)
+        .build()
+    )
 
     conv = ConversationHandler(
         entry_points=[
@@ -1075,20 +1085,45 @@ async def run_bot():
     web_app.router.add_get("/resolve", handle_resolve)
     web_app.router.add_post("/resolve-multi-v2", handle_resolve_multi_v2)
 
+    import asyncio
+
+    async def com_retry(nome, coro_fn, tentativas=6):
+        """Tenta de novo se a rede ainda não estiver pronta (acordando do sono)."""
+        for i in range(1, tentativas + 1):
+            try:
+                return await coro_fn()
+            except Exception:
+                log.exception(f"{nome}: falhou (tentativa {i}/{tentativas})")
+                if i == tentativas:
+                    raise
+                await asyncio.sleep(5 * i)
+
     runner = web.AppRunner(web_app)
-    async with app:
-        await app.bot.set_webhook(url=webhook_url, allowed_updates=Update.ALL_TYPES)
+
+    # 1) sobe o servidor web PRIMEIRO: a Render vê a porta aberta na hora e o
+    #    ping do UptimeRobot / primeira visita já recebem resposta.
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info(f"Servidor web no ar na porta {port}")
+
+    # 2) agora conecta no Telegram, com novas tentativas se der timeout
+    await com_retry("initialize", app.initialize)
+    try:
+        await com_retry(
+            "set_webhook",
+            lambda: app.bot.set_webhook(url=webhook_url, allowed_updates=Update.ALL_TYPES),
+        )
         await app.start()
-        await runner.setup()
-        site = web.TCPSite(runner, "0.0.0.0", port)
-        await site.start()
         log.info(f"Bot iniciado via webhook em {webhook_url}")
-        import asyncio
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
         try:
-            await asyncio.Event().wait()
-        finally:
-            await runner.cleanup()
             await app.stop()
+        except Exception:
+            pass
+        await app.shutdown()
 
 
 if __name__ == "__main__":
