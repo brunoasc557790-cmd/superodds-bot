@@ -932,6 +932,22 @@ async def run_bot():
     # Mensagens que chegam antes (a que ACORDOU o serviço) esperam aqui em vez
     # de dar erro — antes elas eram perdidas.
     pronto = asyncio.Event()
+    fila = asyncio.Queue()      # mensagens recebidas, esperando o bot ficar pronto
+    vistos = []                 # ids recentes, pra ignorar reenvios do Telegram
+
+    async def consumir_fila():
+        """Processa as mensagens da fila assim que o bot estiver pronto."""
+        await pronto.wait()
+        while True:
+            upd = await fila.get()
+
+            async def _um(u=upd):
+                try:
+                    await app.process_update(u)
+                except Exception:
+                    log.exception("Erro ao processar update")
+
+            asyncio.create_task(_um())
 
     conv = ConversationHandler(
         entry_points=[
@@ -971,13 +987,16 @@ async def run_bot():
     webhook_url = f"{RENDER_EXTERNAL_URL}{webhook_path}"
 
     async def handle_webhook(request: web.Request) -> web.Response:
-        try:
-            await asyncio.wait_for(pronto.wait(), timeout=55)
-        except asyncio.TimeoutError:
-            return web.Response(status=503, text="iniciando")
+        # guarda a mensagem e responde "ok" NA HORA pro Telegram (ele desiste de
+        # esperar depois de ~1 min). O processamento acontece assim que o bot
+        # terminar de ligar, mesmo que ele tenha acabado de acordar.
         data = await request.json()
         update = Update.de_json(data, app.bot)
-        await app.process_update(update)
+        if update.update_id in vistos:
+            return web.Response()          # reenvio duplicado, ignora
+        vistos.append(update.update_id)
+        del vistos[:-200]
+        await fila.put(update)
         return web.Response()
 
     async def handle_health(request: web.Request) -> web.Response:
@@ -1114,6 +1133,7 @@ async def run_bot():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     log.info(f"Servidor web no ar na porta {port}")
+    tarefa_fila = asyncio.create_task(consumir_fila())
 
     # 2) agora conecta no Telegram, com novas tentativas se der timeout
     await com_retry("initialize", app.initialize)
